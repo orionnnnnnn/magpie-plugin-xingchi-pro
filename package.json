@@ -1,0 +1,59 @@
+{
+  "name": "magpie-plugin-xingchi-pro",
+  "version": "0.1.0",
+  "description": "Magpie passthrough provider plugin for Xingchi (api.xingchiapi.com): Codex Desktop & Claude Code 1:1 passthrough, 100-turn guard, browser sign-in, multi-group routing, daily check-in and lottery.",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "passthrough.mjs",
+    "panel.mjs",
+    "history.mjs",
+    "turn-limits.mjs",
+    "stream-limits.mjs",
+    "browser.mjs",
+    "README.md",
+    "LICENSE",
+    "icon.svg"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "magpie-plugin",
+    "xingchi",
+    "passthrough",
+    "provider",
+    "checkin"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/orionnnnnnn/magpie-plugin-xingchi-pro.git"
+  },
+  "bugs": {
+    "url": "https://github.com/orionnnnnnn/magpie-plugin-xingchi-pro/issues"
+  },
+  "homepage": "https://github.com/orionnnnnnn/magpie-plugin-xingchi-pro#readme",
+  "magpie": {
+    "icon": "https://raw.githubusercontent.com/orionnnnnnn/magpie-plugin-xingchi-pro/main/icon.svg",
+    "name": "星驰 Pro",
+    "summary": {
+      "en": "Xingchi (api.xingchiapi.com) 1:1 passthrough gateway for Codex Desktop & Claude Code, with 100-turn guard, browser sign-in, multi-group routing, daily check-in and lottery.",
+      "zh": "星驰（api.xingchiapi.com）原样透传增强版：对齐 Codex Desktop / Claude Code 直连请求形态，支持 100 轮无损归档、浏览器登录、多分组路由、每日签到与自动抽奖。"
+    },
+    "maxConcurrency": 4,
+    "options": {
+      "responsesRootPath": true,
+      "preserveTurnState": true,
+      "historyPacking": true,
+      "presetTurnLimits": true,
+      "repackQuantum": 15,
+      "transportRetry": true,
+      "autoProvisionKeys": false
+    }
+  }
+}
