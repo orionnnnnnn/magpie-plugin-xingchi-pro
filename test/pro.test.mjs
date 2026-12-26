@@ -552,6 +552,101 @@ test("cross-agent calls work seamlessly: Claude Code -> GPT model and non-Claude
   )
 })
 
+test("cross-agent GPT calls simulate a full Codex CLI identity and stay sticky", async () => {
+  const calls = []
+  await withMockFetch(
+    async (url, init) => {
+      calls.push({ url, init, headers: new Headers(init?.headers) })
+      return new Response("ok", {
+        status: 200,
+        headers: { "x-codex-turn-state": "sim-state-1" },
+      })
+    },
+    async () => {
+      const plugin = await XingchiProPlugin({ directory: "" })
+      const loaded = await plugin.auth.loader(async () => ({ type: "api", key: "sk-simulate", metadata: {} }))
+      const send = (answer) =>
+        loaded.fetch("https://api.xingchiapi.com/v1/responses", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "user-agent": "claude-cli/2.1.327 (external, cli)",
+            "x-app": "cli",
+            "anthropic-beta": "claude-code-20250219",
+            "x-stainless-lang": "js",
+            "x-api-key": "sk-local",
+            "x-magpie-conversation": "conv-1",
+            "content-length": "123",
+          },
+          body: JSON.stringify({
+            model: "gpt-6.3-astra",
+            stream: true,
+            temperature: 0.2,
+            top_p: 0.9,
+            metadata: { trace: "abc" },
+            max_output_tokens: 512,
+            tools: [{ type: "function", name: "shell", parameters: {} }],
+            reasoning: { effort: "high" },
+            input: [
+              { role: "system", content: "system prompt" },
+              { role: "user", content: [{ type: "input_text", text: "same conversation opener" }] },
+              { role: "assistant", content: [{ type: "output_text", text: answer }] },
+              { role: "user", content: "next" },
+            ],
+          }),
+        })
+
+      await send("answer 1")
+      await send("answer 2")
+      assert.equal(calls.length, 2)
+
+      for (const call of calls) {
+        assert.equal(call.headers.get("user-agent"), "codex_cli_rs/0.180.0")
+        assert.equal(call.headers.get("originator"), "codex_cli_rs")
+        const sid = call.headers.get("session-id")
+        assert.ok(sid, "a stable session id should be simulated")
+        assert.equal(call.headers.get("thread-id"), sid)
+        assert.equal(call.headers.get("x-client-request-id"), sid)
+        assert.equal(call.headers.get("x-codex-window-id"), `${sid}:0`)
+        for (const name of [
+          "x-app",
+          "anthropic-beta",
+          "x-stainless-lang",
+          "x-api-key",
+          "x-magpie-conversation",
+          "content-length",
+        ]) {
+          assert.equal(call.headers.get(name), null, `${name} should be stripped from simulated Codex requests`)
+        }
+
+        const meta = JSON.parse(call.headers.get("x-codex-turn-metadata"))
+        assert.equal(meta.session_id, sid)
+        assert.equal(meta.thread_id, sid)
+        assert.equal(meta.model, "gpt-6.3-astra")
+        assert.equal(meta.reasoning_effort, "high")
+        assert.equal(meta.client_type, "cli")
+
+        const body = JSON.parse(call.init.body)
+        assert.equal(body.store, false)
+        assert.equal(body.instructions, "system prompt")
+        assert.ok(Array.isArray(body.tools) && body.tools.length === 1)
+        for (const field of ["temperature", "top_p", "metadata", "max_output_tokens", "previous_response_id"]) {
+          assert.equal(field in body, false, `${field} should be stripped from simulated Codex requests`)
+        }
+        assert.equal(body.client_metadata.originator, "codex_cli_rs")
+        assert.equal(body.client_metadata.session_id, sid)
+        assert.equal(body.client_metadata.thread_id, sid)
+        assert.equal(body.client_metadata["x-codex-window-id"], `${sid}:0`)
+        assert.equal(body.client_metadata["x-codex-turn-metadata"], call.headers.get("x-codex-turn-metadata"))
+        assert.equal(body.prompt_cache_key, sid)
+      }
+
+      assert.equal(calls[0].headers.get("session-id"), calls[1].headers.get("session-id"))
+      assert.equal(calls[1].headers.get("x-codex-turn-state"), "sim-state-1")
+    },
+  )
+})
+
 test("waitForBrowserSession tolerates prolonged SecurityError / opaque-origin interstitials until login completes", async () => {
   let step = 0
   const result = await waitForBrowserSession(

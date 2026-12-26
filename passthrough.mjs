@@ -46,6 +46,96 @@ export const CLAUDE_CODE_IDENTITY = "You are Claude Code, Anthropic's official C
 const CLAUDE_CODE_IDENTITY_PATTERN =
   /You are Claude Code, Anthropic's official CLI for Claude|built on Anthropic's Claude Agent SDK/
 
+export const CODEX_CLI_ORIGINATOR = "codex_cli_rs"
+export const CODEX_CLI_CLIENT_TYPE = "cli"
+
+// 模拟 Codex 时只保留原生 Codex 请求头；其余客户端（Claude Code / OpenCode 等）的头一律清掉。
+const CODEX_NATIVE_HEADER_NAMES = new Set([
+  "accept",
+  "authorization",
+  "content-type",
+  "openai-beta",
+  "originator",
+  "session-id",
+  "thread-id",
+  "user-agent",
+  "x-client-request-id",
+])
+
+// 模拟 Codex 时只保留原生 Codex 的 Responses 请求体字段。
+const CODEX_NATIVE_BODY_FIELDS = new Set([
+  "client_metadata",
+  "include",
+  "input",
+  "instructions",
+  "model",
+  "parallel_tool_calls",
+  "prompt_cache_key",
+  "reasoning",
+  "service_tier",
+  "store",
+  "stream",
+  "text",
+  "tool_choice",
+  "tools",
+])
+
+function isCodexNativeHeaderName(name) {
+  const lower = String(name).toLowerCase()
+  return (
+    CODEX_NATIVE_HEADER_NAMES.has(lower) ||
+    lower.startsWith("x-codex-") ||
+    lower.startsWith("x-openai-")
+  )
+}
+
+function isCodexClientMetadataKey(key) {
+  const lower = String(key).toLowerCase()
+  return (
+    lower === "originator" ||
+    lower === "session_id" ||
+    lower === "thread_id" ||
+    lower.startsWith("x-codex-")
+  )
+}
+
+export function retainOnlyCodexNativeHeaders(headers) {
+  for (const name of [...headers.keys()]) {
+    if (!isCodexNativeHeaderName(name)) headers.delete(name)
+  }
+  return headers
+}
+
+export function retainOnlyCodexNativeBody(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body) || !Array.isArray(body.input)) return body
+  let changed = false
+  const next = {}
+  for (const [key, value] of Object.entries(body)) {
+    if (!CODEX_NATIVE_BODY_FIELDS.has(key)) {
+      changed = true
+      continue
+    }
+    next[key] = value
+  }
+  if (
+    next.client_metadata &&
+    typeof next.client_metadata === "object" &&
+    !Array.isArray(next.client_metadata)
+  ) {
+    const meta = {}
+    let metaChanged = false
+    for (const [key, value] of Object.entries(next.client_metadata)) {
+      if (isCodexClientMetadataKey(key)) meta[key] = value
+      else metaChanged = true
+    }
+    if (metaChanged) {
+      next.client_metadata = meta
+      changed = true
+    }
+  }
+  return changed ? next : body
+}
+
 export function uaToken(ua) {
   if (!ua || typeof ua !== "string") return null
   const slash = ua.indexOf("/")
@@ -258,6 +348,96 @@ export function sessionIdFromHeaders(headers, parsedBody) {
   return typeof fromBody === "string" ? fromBody.trim() : ""
 }
 
+function uuidFromSeed(seed) {
+  const hex = createHash("sha256").update(seed).digest("hex")
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`
+}
+
+export function codexInstallationId(seed) {
+  return uuidFromSeed(`magpie-codex-installation:${seed ?? ""}`)
+}
+
+// 为非 Codex 客户端（Claude Code / OpenCode 等）生成一个跨轮稳定的会话标识。
+export function deriveCodexSessionId(parsedBody) {
+  if (!parsedBody || typeof parsedBody !== "object") return ""
+  const items = Array.isArray(parsedBody.input)
+    ? parsedBody.input
+    : Array.isArray(parsedBody.messages)
+      ? parsedBody.messages
+      : []
+  let firstUser = ""
+  for (const item of items) {
+    if (item && typeof item === "object" && item.role === "user") {
+      firstUser = itemText(item)
+      if (firstUser) break
+    }
+  }
+  if (!firstUser) return ""
+  return uuidFromSeed(`magpie-codex-session:${parsedBody.model ?? ""}:${firstUser}`)
+}
+
+export function codexTurnMetadataText({ sessionId, threadId, model, reasoningEffort, installationId } = {}) {
+  if (!sessionId) return ""
+  const meta = {
+    ...(installationId ? { installation_id: installationId } : {}),
+    session_id: sessionId,
+    thread_id: threadId ?? sessionId,
+    ...(model ? { model } : {}),
+    ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+    client_type: CODEX_CLI_CLIENT_TYPE,
+  }
+  return JSON.stringify(meta)
+}
+
+// 跨 Agent（Claude Code / OpenCode 等）调用 GPT/Codex 模型时，补齐 Codex CLI 原生请求头。
+// 该函数只处理已清掉非 Codex 头的请求；原生 Codex 请求全程不经过这里。
+export function applyCodexClientHeaders(headers, { sessionId, codexMeta } = {}) {
+  headers.set("originator", CODEX_CLI_ORIGINATOR)
+  if (!sessionId) return headers
+  for (const name of ["session-id", "thread-id", "x-client-request-id"]) {
+    if (!headers.has(name)) headers.set(name, sessionId)
+  }
+  if (!headers.has("x-codex-window-id")) headers.set("x-codex-window-id", `${sessionId}:0`)
+  if (codexMeta && !headers.has("x-codex-turn-metadata")) {
+    headers.set("x-codex-turn-metadata", codexMeta)
+  }
+  return headers
+}
+
+// 在 Responses 请求体里补齐 Codex CLI 的 client_metadata 身份字段。
+// 该函数只处理已清掉非 Codex 字段的请求体；原生 Codex 请求全程不经过这里。
+export function applyCodexClientMetadata(body, { sessionId, codexMeta } = {}) {
+  if (!body || typeof body !== "object" || !Array.isArray(body.input) || !sessionId) return body
+  let changed = false
+  const next = { ...body }
+  const existing =
+    next.client_metadata &&
+    typeof next.client_metadata === "object" &&
+    !Array.isArray(next.client_metadata)
+      ? next.client_metadata
+      : null
+  const clientMeta = existing ? { ...existing } : {}
+  const setIfMissing = (key, value) => {
+    if (clientMeta[key] !== undefined) return
+    clientMeta[key] = value
+    changed = true
+  }
+  if (clientMeta.originator !== CODEX_CLI_ORIGINATOR) {
+    clientMeta.originator = CODEX_CLI_ORIGINATOR
+    changed = true
+  }
+  setIfMissing("session_id", sessionId)
+  setIfMissing("thread_id", sessionId)
+  if (codexMeta) setIfMissing("x-codex-turn-metadata", codexMeta)
+  setIfMissing("x-codex-window-id", `${sessionId}:0`)
+  if (changed) next.client_metadata = clientMeta
+  if (!next.prompt_cache_key) {
+    next.prompt_cache_key = sessionId
+    changed = true
+  }
+  return changed ? next : body
+}
+
 export function createTurnStateCache(maxEntries = 500) {
   const map = new Map()
   const makeScope = (origin, credential, sessionId) => {
@@ -308,6 +488,9 @@ export function prepareDirectHeaders(
     providerId,
     userAgentOverride,
     cachedTurnState,
+    simulateCodex = false,
+    sessionId = "",
+    codexMeta = "",
   },
 ) {
   const headers = new Headers(inputHeaders)
@@ -338,25 +521,30 @@ export function prepareDirectHeaders(
     if (cleaned !== turnMeta) headers.set("x-codex-turn-metadata", cleaned)
   }
 
-  // 4) User-Agent：
+  // 4) User-Agent 与身份：
   //    - 原生 Codex Desktop / Codex CLI / Claude Code 同协议请求一律原样保留，绝不覆写；
   //    - 跨 Agent 调用 GPT/Codex 模型（例如 Claude Code / OpenCode 调 gpt-6.3-astra）时，
-  //      星驰 Codex 渠道会校验 Codex 客户端 UA，因此统一补成合法的 Codex UA；
+  //      只保留原生 Codex 的头，补齐 Codex UA 以及 originator / session-id /
+  //      thread-id / x-codex-window-id / x-codex-turn-metadata 等 Codex CLI 参数；
   //    - 其他非白名单客户端则补成 DEFAULT_UA。
   if (!nativeCodex && !nativeClaude) {
+    if (simulateCodex) retainOnlyCodexNativeHeaders(headers)
     const currentUa = headers.get("user-agent")
     const token = uaToken(currentUa)
-    if (userAgentOverride) {
+    if (simulateCodex) {
+      headers.set("user-agent", CODEX_FALLBACK_UA)
+    } else if (userAgentOverride) {
       headers.set("user-agent", userAgentOverride)
     } else if (requiresCodexClient(upstreamModel)) {
       headers.set("user-agent", CODEX_FALLBACK_UA)
     } else if (!token || !ALLOWED_UA_TOKENS.has(token)) {
       headers.set("user-agent", DEFAULT_UA)
     }
+    if (simulateCodex) applyCodexClientHeaders(headers, { sessionId, codexMeta })
   }
 
   // 5) 若上游上次返回了 X-Codex-Turn-State 且本次客户端未带，补回以保持节点粘性
-  if (nativeCodex && cachedTurnState && !headers.has("x-codex-turn-state")) {
+  if ((nativeCodex || simulateCodex) && cachedTurnState && !headers.has("x-codex-turn-state")) {
     headers.set("x-codex-turn-state", cachedTurnState)
   }
 

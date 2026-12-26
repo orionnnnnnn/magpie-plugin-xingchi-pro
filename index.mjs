@@ -20,8 +20,12 @@ import { countResponsesModelTurns, packResponsesHistory } from "./history.mjs"
 import { createTurnLimitCache, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
 import { inspectStreamTurnLimit } from "./stream-limits.mjs"
 import {
+  applyCodexClientMetadata,
   cleanPassthroughBodyText,
+  codexInstallationId,
+  codexTurnMetadataText,
   createTurnStateCache,
+  deriveCodexSessionId,
   extractGroupMark,
   isClaudeModel,
   isNativeClaudeRequest,
@@ -30,6 +34,8 @@ import {
   normalizeFallbackResponsesBody,
   pickPanelUserAgent,
   prepareDirectHeaders,
+  requiresCodexClient,
+  retainOnlyCodexNativeBody,
   resolveUserAgent,
   rewriteUpstreamUrl,
   sameOriginAsBase,
@@ -604,6 +610,12 @@ export const XingchiProPlugin = async (input, options) => {
             const claudeRequest = isClaudeModel(upstreamModel)
             const nativeCodex = !claudeRequest && isNativeCodexRequest(incomingHeaders, parsedBody)
             const nativeClaude = claudeRequest && isNativeClaudeRequest(incomingHeaders)
+            // 非原生 Codex 客户端（Claude Code / OpenCode 等）调用 GPT/Codex 模型时，
+            // 在网关侧模拟 Codex CLI 身份，避免上游按客户端类型拒绝。
+            const simulateCodex =
+              !nativeCodex && !nativeClaude && requiresCodexClient(upstreamModel)
+            let sessionId = sessionIdFromHeaders(incomingHeaders, parsedBody)
+            if (!sessionId && simulateCodex) sessionId = deriveCodexSessionId(parsedBody)
 
             // 按多分组路由挑选对应 API key（不改写请求体）
             let activeKey = defaultKey
@@ -628,6 +640,19 @@ export const XingchiProPlugin = async (input, options) => {
                 activeKey = groupKey
               }
             }
+
+            const rawReasoningEffort =
+              typeof parsedBody?.reasoning?.effort === "string" ? parsedBody.reasoning.effort : undefined
+            const codexMeta =
+              simulateCodex && sessionId
+                ? codexTurnMetadataText({
+                    sessionId,
+                    model: upstreamModel,
+                    reasoningEffort:
+                      rawReasoningEffort?.toLowerCase() === "ultra" ? "max" : rawReasoningEffort,
+                    installationId: codexInstallationId(activeKey || defaultKey),
+                  })
+                : ""
 
             // 准备最终请求体：原生 Codex / 原生 Claude 未超限时原字节透传，绝不重排或增删字段；
             // Responses 请求若接近或触及 100 轮上限，则在保留开头 developer/additional_tools 的前提下无损归档旧历史。
@@ -685,7 +710,15 @@ export const XingchiProPlugin = async (input, options) => {
                     providerId: PROVIDER,
                   }).text
                 }
-                const normalized = normalizeFallbackResponsesBody(nextText)
+                let normalized = normalizeFallbackResponsesBody(nextText)
+                if (simulateCodex && sessionId) {
+                  try {
+                    const parsed = JSON.parse(normalized)
+                    let identified = retainOnlyCodexNativeBody(parsed)
+                    identified = applyCodexClientMetadata(identified, { sessionId, codexMeta })
+                    if (identified !== parsed) normalized = JSON.stringify(identified)
+                  } catch {}
+                }
                 if (normalized !== bodyText) {
                   baseBodyText = normalized
                   baseBodyChanged = true
@@ -729,9 +762,8 @@ export const XingchiProPlugin = async (input, options) => {
             try {
               targetOrigin = new URL(targetUrl).origin
             } catch {}
-            const sessionId = sessionIdFromHeaders(incomingHeaders, parsedBody)
             const cachedTurnState =
-              preserveTurnState && credentialAllowed && nativeCodex
+              preserveTurnState && credentialAllowed && (nativeCodex || simulateCodex)
                 ? turnStates.get(targetOrigin, activeKey, sessionId)
                 : ""
 
@@ -745,6 +777,9 @@ export const XingchiProPlugin = async (input, options) => {
               providerId: PROVIDER,
               userAgentOverride,
               cachedTurnState,
+              simulateCodex,
+              sessionId,
+              codexMeta,
             })
 
             // fetch 不会像 Authorization 一样在跨域重定向时自动剥离 x-api-key
@@ -838,7 +873,7 @@ export const XingchiProPlugin = async (input, options) => {
               }
 
               // 缓存上游返回的 X-Codex-Turn-State 供同会话下轮透传
-              if (preserveTurnState && credentialAllowed && nativeCodex && response?.ok) {
+              if (preserveTurnState && credentialAllowed && (nativeCodex || simulateCodex) && response?.ok) {
                 const nextState = response.headers?.get("x-codex-turn-state")
                 if (nextState && sessionId) {
                   turnStates.set(targetOrigin, activeKey, sessionId, nextState)
