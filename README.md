@@ -99,7 +99,7 @@ magpie provider test xingchi-pro
   - OpenAI Responses 默认发往 `POST https://api.xingchiapi.com/responses`（不带 `/v1`）；
   - 原样保留 `Codex Desktop/...`、`codex_cli_rs/...`、`claude-cli/...` 的真实 `User-Agent` 及全套 `originator`、`x-codex-*`、`x-openai-*`、`session-id`、`thread-id`、`anthropic-beta`、`x-app`、`x-stainless-*` 头；
   - 自动剥离 Magpie 注入的 `x-openai-actor-authorization: magpie`（保留客户端原生值），并还原 `x-codex-turn-metadata` 中携带的 `xingchi-pro/` 模型前缀。
-- **节点粘性保持**：按 `origin + key + session-id` 缓存星驰返回的 `X-Codex-Turn-State`，同会话后续轮次自动补回。
+- **节点粘性保持**：按 `origin + key + session-id` 缓存星驰返回的 `X-Codex-Turn-State`，同会话后续轮次自动补回。Responses 流确认成功后才更新状态。失败时清除旧状态，同一会话的较早请求迟到时不会覆盖新状态。
 - **跨 Agent 模拟 Codex 客户端**：非 Codex 客户端（Claude Code / OpenCode 等）调用 `gpt-*` / `codex-*` 时，只保留原生 Codex 的请求头与 Responses 字段，清掉其他客户端（Anthropic / Claude Code / OpenCode 等）的头和字段；再补齐 Codex CLI 的 `User-Agent`、`originator`、`session-id` / `thread-id` / `x-client-request-id` / `x-codex-window-id` / `x-codex-turn-metadata` 请求头，以及请求体中的 `client_metadata`、`prompt_cache_key`，并沿用 `X-Codex-Turn-State` 粘性缓存。
 
 ### 2. 透传兼容的 100 轮防撞墙保护
@@ -127,6 +127,15 @@ magpie provider test xingchi-pro
 
 ---
 
+### 工具参数生成停滞时如何处理
+
+Codex 使用 Responses 流生成本地函数或自定义工具的参数时，如果上游连续 90 秒没有有效进展，插件会关闭该流并报告 `xingchi_tool_input_stalled`。已开始输出的请求由客户端决定是否重试。手动停止会取消上游读取。
+
+- 只计算等待读取上游数据的时间。有效的参数、文本或推理增量会重新计时。工具执行、仅推理和下游读取变慢不受这个阈值限制。
+- 心跳和纯空白不重置计时。长度不超过 256 个 UTF-16 代码单元的相同参数片段连续出现 32 次后，更多相同片段也不重置计时。交替重复的不同片段仍可能被视为进展。
+- 一旦已有完整工具调用、服务端工具、带输出的响应快照，或无法可靠解析某个事件，插件会停止该响应的停滞检测，降低重试造成重复执行的风险。
+- 如果上游会长时间缓冲参数，可能出现误中断。可提高 `toolInputIdleSeconds` 或设为 `0` 关闭。
+
 ## 配置选项
 
 在 Magpie 的 **设置 → 插件 → 星驰 Pro** 中可按需调整（全部开箱即用，通常无需修改）：
@@ -138,6 +147,7 @@ magpie provider test xingchi-pro
 | `historyPacking` | `boolean` | `true` | 触及轮次上限时无损归档早期历史（未超限时零改写字节） |
 | `presetTurnLimits` | `boolean` | `true` | 预设 100 轮冷启动上限，同时自动学习上游返回的真实限制 |
 | `repackQuantum` | `number` | `15` | 归档边界对齐粒度（轮数），最大化命中上游前缀缓存 |
+| `toolInputIdleSeconds` | `number` | `90` | 工具参数生成期间允许无有效进展的等待秒数。可设 1 至 3600 的整数，0 关闭 |
 | `transportRetry` | `boolean` | `true` | 仅在收到响应头前的连接复位时原样重发一次 |
 | `autoProvisionKeys` | `boolean` | `false` | 面板无已绑定分组的 Key 时，是否允许插件自动新建/改绑 Key |
 

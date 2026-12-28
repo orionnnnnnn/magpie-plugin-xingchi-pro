@@ -11,6 +11,7 @@
     "history.mjs",
     "turn-limits.mjs",
     "stream-limits.mjs",
+    "tool-progress.mjs",
     "browser.mjs",
     "README.md",
     "LICENSE",
@@ -52,6 +53,7 @@
       "historyPacking": true,
       "presetTurnLimits": true,
       "repackQuantum": 15,
+      "toolInputIdleSeconds": 90,
       "transportRetry": true,
       "autoProvisionKeys": false
     }

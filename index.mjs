@@ -7,7 +7,7 @@
 //    - OpenAI Responses 默认发往 https://api.xingchiapi.com/responses（不带 /v1）
 //    - 保留 Codex Desktop/... 与 codex_cli_rs/... 原生 User-Agent 及全套 x-codex-* / originator 头
 //    - 移除 x-openai-actor-authorization: magpie，还原 x-codex-turn-metadata 里的模型前缀
-//    - 不对原生 Codex 请求执行 normalizeResponsesBody / historyPacking，保留 additional_tools、
+//    - 原生 Codex 请求按需整理历史，保留开头的 additional_tools、
 //      developer 消息、client_metadata 与原始 reasoning 字段
 //    - 按会话缓存并回传 X-Codex-Turn-State，维持上游节点粘性
 // 3) 完整保留星驰的登录与附加能力：浏览器登录（CDP）、API Key、网页令牌、多分组 Key 路由、
@@ -18,7 +18,8 @@ import { setTimeout as delay } from "node:timers/promises"
 import { openBrowserSession } from "./browser.mjs"
 import { countResponsesModelTurns, packResponsesHistory } from "./history.mjs"
 import { createTurnLimitCache, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
-import { inspectStreamTurnLimit } from "./stream-limits.mjs"
+import { inspectStreamTurnLimit, isEventStream } from "./stream-limits.mjs"
+import { toolIdleMs } from "./tool-progress.mjs"
 import {
   applyCodexClientMetadata,
   cleanPassthroughBodyText,
@@ -237,6 +238,7 @@ export const XingchiProPlugin = async (input, options) => {
   const responsesBaseUrl = responsesRootPath ? rootBaseUrl : v1BaseUrl
   const panelBase = options?.panelBaseUrl ?? panelBaseFrom(v1BaseUrl)
   const userAgentOverride = resolveUserAgent(options?.userAgent)
+  const idleMs = toolIdleMs(options?.toolInputIdleSeconds)
   const preserveTurnState = options?.preserveTurnState !== false
   const transportRetry = options?.transportRetry !== false
   const historyPacking = options?.historyPacking !== false
@@ -815,10 +817,22 @@ export const XingchiProPlugin = async (input, options) => {
                   signal,
                 })
 
+              signal?.throwIfAborted()
+              const affinity = preserveTurnState && credentialAllowed && (nativeCodex || simulateCodex) && sessionId
+                ? turnStates.begin(targetOrigin, activeKey, sessionId)
+                : undefined
+              const finish = (success, nextState) => {
+                affinity?.(success, nextState)
+                if (!success && cachedTurnState && !incomingHeaders.has("x-codex-turn-state")) {
+                  headers.delete("x-codex-turn-state")
+                }
+              }
+              if (built.serializedText !== bodyText) headers.delete("content-length")
               let response
               try {
                 response = await send()
               } catch (error) {
+                finish(false)
                 if (transportRetry && !transportRetried && isRetryableTransportError(error) && !signal?.aborted) {
                   transportRetried = true
                   await delay(800, undefined, { signal }).catch(() => {})
@@ -829,13 +843,20 @@ export const XingchiProPlugin = async (input, options) => {
               }
 
               // 检测上游返回的 100 轮/单会话轮次上限报错（覆盖 SSE 流开头与非流式 JSON 错误）
+              const nextState = response.headers.get("x-codex-turn-state")
+              let successful = response.ok
               if (scope && response) {
                 const contentType = response.headers?.get("content-type") ?? ""
-                if (contentType.includes("text/event-stream")) {
+                if (response.body && isEventStream(contentType)) {
                   const inspected = await inspectStreamTurnLimit(
                     response,
                     (fb) => rememberFeedback(fb, built.sentModels),
-                    { peek: canPack && !turnRetried },
+                    {
+                      peek: canPack && !turnRetried,
+                      idleMs: successful ? idleMs : 0,
+                      onResult: ok => finish(successful && ok, nextState),
+                      signal,
+                    },
                   )
                   response = inspected.response
                   if (inspected.feedback !== undefined) {
@@ -850,13 +871,17 @@ export const XingchiProPlugin = async (input, options) => {
                       }
                     }
                   }
-                } else if (!response.ok || contentType.includes("application/json")) {
+                  return response
+                } else if (!response.ok || contentType.toLowerCase().includes("application/json")) {
                   const cloneText = await response.clone().text().catch(() => "")
                   let payload
                   try {
                     payload = JSON.parse(cloneText)
                   } catch {}
+                  successful = successful && !!payload && !payload.error && !payload.response?.error &&
+                    !["failed", "incomplete", "cancelled", "canceled"].includes(payload.status ?? payload.response?.status)
                   const feedback = parseTurnFeedback(payload)
+                  if (!successful || feedback !== undefined) finish(false)
                   if (feedback !== undefined) {
                     await rememberFeedback(feedback, built.sentModels)
                     if (canPack && !turnRetried) {
@@ -872,14 +897,7 @@ export const XingchiProPlugin = async (input, options) => {
                 }
               }
 
-              // 缓存上游返回的 X-Codex-Turn-State 供同会话下轮透传
-              if (preserveTurnState && credentialAllowed && (nativeCodex || simulateCodex) && response?.ok) {
-                const nextState = response.headers?.get("x-codex-turn-state")
-                if (nextState && sessionId) {
-                  turnStates.set(targetOrigin, activeKey, sessionId, nextState)
-                }
-              }
-
+              finish(successful, nextState)
               return response
             }
           },

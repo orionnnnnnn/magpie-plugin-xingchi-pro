@@ -263,55 +263,73 @@ export function cleanCodexTurnMetadata(raw, upstreamModel, providerId) {
   if (!parsed || typeof parsed !== "object" || typeof parsed.model !== "string") return raw
   const cleaned = normalizeMetadataModel(parsed.model, upstreamModel, providerId)
   if (cleaned === parsed.model) return raw
-  return JSON.stringify({ ...parsed, model: cleaned })
+  return replaceStringAt(raw, ["model"], parsed.model, cleaned)
 }
 
-// 在尽量不动任何无关字节的前提下，清理透传请求体里的：
-//   1) 顶层 model 的分组后缀（如 gpt-6.3-astra-g4 -> gpt-6.3-astra）
-//   2) client_metadata["x-codex-turn-metadata"] 中带供应商前缀的 model
-// 若均无需改动，changed 为 false，调用方可直接发送原始 body 字节。
-export function cleanPassthroughBodyText(text, { parsed, upstreamModel, groupMarkRaw, providerId } = {}) {
-  let out = text
-  let changed = false
-
-  if (groupMarkRaw && upstreamModel && groupMarkRaw !== upstreamModel) {
-    const encodedRaw = JSON.stringify(groupMarkRaw)
-    const encodedClean = JSON.stringify(upstreamModel)
-    const modelPattern = new RegExp(`("model"\\s*:\\s*)${escapeRegExp(encodedRaw)}`)
-    if (modelPattern.test(out)) {
-      out = out.replace(modelPattern, `$1${encodedClean}`)
-      changed = true
-    } else if (parsed && typeof parsed === "object") {
-      parsed = { ...parsed, model: upstreamModel }
-      out = JSON.stringify(parsed)
-      changed = true
-    }
+// Operate on an already parsed JSON object's member spans. Keep all other bytes,
+// including whitespace, escape choices and integer literals outside JS precision.
+function stringEnd(text, start) {
+  let end = start
+  while ((end = text.indexOf('"', end + 1)) >= 0) {
+    let i = end
+    while (text.charCodeAt(i - 1) === 92) i--
+    if ((end - i) % 2 === 0) return end + 1
   }
+  return text.length
+}
 
-  const rawMeta = parsed?.client_metadata?.["x-codex-turn-metadata"]
-  if (typeof rawMeta === "string") {
-    const cleanedMeta = cleanCodexTurnMetadata(rawMeta, upstreamModel, providerId)
-    if (cleanedMeta !== rawMeta) {
-      const encodedOld = JSON.stringify(rawMeta)
-      const encodedNew = JSON.stringify(cleanedMeta)
-      if (out.includes(encodedOld)) {
-        out = out.replace(encodedOld, encodedNew)
-      } else {
-        const clone = JSON.parse(out)
-        if (clone?.client_metadata && typeof clone.client_metadata === "object") {
-          clone.client_metadata["x-codex-turn-metadata"] = cleanedMeta
-        }
-        out = JSON.stringify(clone)
+// Keys buried inside input, tool schemas, etc. cannot match a parent key.
+// Duplicate keys follow JSON.parse (the last occurrence wins).
+function memberSpan(text, start, name) {
+  if (text[start] !== "{") return
+  let depth = 0, value, span
+  for (let i = start + 1; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === '"') {
+      const end = stringEnd(text, i)
+      if (!depth && value === undefined) {
+        const key = JSON.parse(text.slice(i, end))
+        let j = text.indexOf(":", end) + 1
+        while (j < text.length && text.charCodeAt(j) <= 32) j++
+        value = key === name ? j : -1
+        i = j - 1
+      } else i = end - 1
+    } else if (ch === "[" || ch === "{") depth++
+    else if (!depth && (ch === "," || ch === "}")) {
+      if (value >= 0) {
+        let end = i
+        while (end > value && text.charCodeAt(end - 1) <= 32) end--
+        span = [value, end]
       }
-      changed = true
-    }
+      if (ch === "}") break
+      value = undefined
+    } else if (ch === "]" || ch === "}") depth--
   }
-
-  return { text: out, changed }
+  return span
 }
 
-function escapeRegExp(str) {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+function replaceStringAt(text, path, expected, replacement) {
+  let start = text.indexOf("{"), end
+  for (const key of path) {
+    const span = memberSpan(text, start, key)
+    if (!span) return text
+    ;[start, end] = span
+  }
+  if (text[start] !== '"' || JSON.parse(text.slice(start, end)) !== expected) return text
+  return text.slice(0, start) + JSON.stringify(replacement) + text.slice(end)
+}
+
+export function cleanPassthroughBodyText(text, { parsed, upstreamModel, groupMarkRaw, providerId } = {}) {
+  const rawMeta = parsed?.client_metadata?.["x-codex-turn-metadata"]
+  let out = text
+  if (groupMarkRaw && upstreamModel && groupMarkRaw !== upstreamModel && parsed?.model === groupMarkRaw) {
+    out = replaceStringAt(out, ["model"], groupMarkRaw, upstreamModel)
+  }
+  if (typeof rawMeta === "string") {
+    const clean = cleanCodexTurnMetadata(rawMeta, upstreamModel, providerId)
+    if (clean !== rawMeta) out = replaceStringAt(out, ["client_metadata", "x-codex-turn-metadata"], rawMeta, clean)
+  }
+  return { text: out, changed: out !== text }
 }
 
 // 当 responsesRootPath 开启时，将发往星驰的 /v1/responses 对齐为 /responses（与抓包 9160 一致），
@@ -446,33 +464,40 @@ export function createTurnStateCache(maxEntries = 500) {
     return `${origin}\0${keyHash}\0${sessionId}`
   }
 
+  function insert(scope, entry) {
+    map.delete(scope)
+    map.set(scope, entry)
+    while (map.size > maxEntries) map.delete(map.keys().next().value)
+  }
   return {
     get(origin, credential, sessionId) {
       const scope = makeScope(origin, credential, sessionId)
-      if (!scope || !map.has(scope)) return ""
-      const value = map.get(scope)
-      // LRU refresh
-      map.delete(scope)
-      map.set(scope, value)
-      return value
+      const entry = scope && map.get(scope)
+      if (!entry) return ""
+      insert(scope, entry)
+      return entry.value
     },
     set(origin, credential, sessionId, turnState) {
       const scope = makeScope(origin, credential, sessionId)
-      const val = typeof turnState === "string" ? turnState.trim() : ""
-      if (!scope || !val) return
-      if (map.has(scope)) map.delete(scope)
-      map.set(scope, val)
-      while (map.size > maxEntries) {
-        const oldest = map.keys().next().value
-        map.delete(oldest)
+      const value = typeof turnState === "string" ? turnState.trim() : ""
+      if (scope && value) insert(scope, { value })
+    },
+    // Only the latest request for this route may change its affinity. Delay
+    // committing the response header until the SSE stream actually succeeds.
+    begin(origin, credential, sessionId) {
+      const scope = makeScope(origin, credential, sessionId)
+      if (!scope) return
+      const ticket = { value: map.get(scope)?.value ?? "" }
+      insert(scope, ticket)
+      return (success, header) => {
+        if (map.get(scope) !== ticket) return
+        const value = (typeof header === "string" && header.trim()) || ticket.value
+        if (success && value) insert(scope, { value })
+        else map.delete(scope)
       }
     },
-    clear() {
-      map.clear()
-    },
-    get size() {
-      return map.size
-    },
+    clear() { map.clear() },
+    get size() { return map.size },
   }
 }
 
